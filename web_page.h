@@ -42,11 +42,18 @@ input{font-family:inherit;padding:7px 10px;border:1px solid #a2a9b1;border-radiu
 input:focus{outline:2px solid #36c;outline-offset:-1px}
 input.grow{flex:1}
 input.name{width:170px}
+#adminPin{width:140px}
 
 textarea{width:100%;height:180px;font-size:14px;font-family:monospace;border:1px solid #a2a9b1;padding:8px}
+#noteText{width:100%;height:90px;font-size:15px;font-family:inherit;border:1px solid #a2a9b1;padding:8px;margin:6px 0}
 
 .toolbar{display:flex;gap:8px;margin:10px 0 14px;flex-wrap:wrap;align-items:center}
 .search-row{display:flex;gap:8px;margin-bottom:8px}
+
+/* ---------- inline panels (replace browser prompts, which iOS captive sheets block) ---------- */
+.panel{border:1px solid #a2a9b1;background:#f8f9fa;padding:10px 12px;margin:8px 0 12px}
+#adminPanel{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#notePanel label{font-size:14px}
 
 /* ---------- headings ---------- */
 .section-h{font-family:Georgia,'Linux Libertine','Times New Roman',serif;font-weight:normal;font-size:22px;border-bottom:1px solid #a2a9b1;margin:24px 0 12px;padding-bottom:2px}
@@ -123,6 +130,13 @@ footer p{margin:0 0 6px}
   </nav>
 </header>
 
+<div id="adminPanel" class="panel hidden">
+  <strong>Admin</strong>
+  <input id="adminPin" type="password" inputmode="numeric" placeholder="PIN" autocomplete="off" aria-label="Admin PIN">
+  <button id="adminUnlock" class="primary" type="button">Unlock</button>
+  <button id="adminCancel" type="button">Cancel</button>
+</div>
+
 <main>
   <section id="home">
     <p id="hubWelcome" class="welcome"></p>
@@ -165,6 +179,16 @@ footer p{margin:0 0 6px}
           <button id="noteBtn" type="button">Add note</button>
           <button id="backBtn" type="button">Back</button>
         </div>
+
+        <div id="notePanel" class="panel hidden">
+          <label for="noteText"><strong>Note for this paragraph</strong> (280 characters max)</label>
+          <textarea id="noteText" maxlength="280" aria-label="Note text"></textarea>
+          <div class="toolbar">
+            <button id="noteSave" class="primary" type="button">Save note</button>
+            <button id="noteCancel" type="button">Cancel</button>
+          </div>
+        </div>
+
         <div id="paras"></div>
         <div id="credit" class="credit"></div>
       </div>
@@ -190,7 +214,7 @@ footer p{margin:0 0 6px}
 
 <footer>
   <p id="licence"></p>
-  <p> </p>
+  <p><3</p>
 </footer>
 
 <script>
@@ -201,6 +225,14 @@ footer p{margin:0 0 6px}
   const esc = s => String(s).replace(/[&<>"']/g, c =>
     ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const stripHash = s => String(s).replace(/^#+\s*/, '');
+
+  // Removes leftover wiki markup such as <ref>, <rev>, <span>. Paragraph numbers
+  // are not changed, so saved notes still point at the right paragraph.
+  const cleanText = s => String(s)
+    .replace(/<[^>]*>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
   const wikiUrl = t => 'https://en.wikipedia.org/wiki/' + encodeURIComponent(String(t).replace(/ /g, '_'));
 
   const state = { title: '', paras: [], favs: {}, sel: -1, busy: false, exporting: false, pin: '' };
@@ -269,11 +301,12 @@ footer p{margin:0 0 6px}
     $('daily').innerHTML = '<p class="hint">Loading...</p>';
     try {
       const j = await api('/api/daily?d=' + todayNumber());
+      const excerpt = cleanText(j.d || '');
       $('daily').innerHTML =
         `<div class="card">
            <span class="badge">Today's pick</span>
            <div class="card-t" data-t="${esc(j.t)}" role="button" tabindex="0">${esc(j.t)}</div>
-           ${j.d ? `<div class="card-s">${esc(j.d)}</div>` : ''}
+           ${excerpt ? `<div class="card-s">${esc(excerpt)}</div>` : ''}
          </div>`;
     } catch (e) {
       $('daily').innerHTML = '<p class="hint">Could not load today\'s article.</p>';
@@ -290,12 +323,13 @@ footer p{margin:0 0 6px}
   }
 
   function appendCards(list) {
-    const html = list.map(f =>
-      `<div class="card">
+    const html = list.map(f => {
+      const excerpt = cleanText(f.d || '');
+      return `<div class="card">
          <div class="card-t" data-t="${esc(f.t)}" role="button" tabindex="0">${esc(f.t)}</div>
-         ${f.d ? `<div class="card-s">${esc(f.d)}</div>` : ''}
-       </div>`
-    ).join('');
+         ${excerpt ? `<div class="card-s">${esc(excerpt)}</div>` : ''}
+       </div>`;
+    }).join('');
     $('feed').insertAdjacentHTML('beforeend', html);
   }
 
@@ -373,6 +407,7 @@ footer p{margin:0 0 6px}
       state.title = a.title || t;
       state.paras = a.paras;
       state.sel = -1;
+      closeNote();
       await loadFavs();
       $('atitle').textContent = state.title;
       renderArticle();
@@ -387,7 +422,7 @@ footer p{margin:0 0 6px}
     const toc = $('toc');
     if (heads.length) {
       toc.innerHTML = '<b>Contents</b>' + heads.map(i =>
-        `<button type="button" data-i="${i}">${esc(stripHash(state.paras[i]))}</button>`).join('');
+        `<button type="button" data-i="${i}">${esc(cleanText(stripHash(state.paras[i])))}</button>`).join('');
       toc.classList.remove('hidden');
     } else {
       toc.innerHTML = '';
@@ -399,7 +434,12 @@ footer p{margin:0 0 6px}
     } else {
       $('paras').innerHTML = state.paras.map((p, i) => {
         if (!p.length) return '';
-        if (p.startsWith('#')) return `<h2 class="sec" id="h${i}">${esc(stripHash(p))}</h2>`;
+        if (p.startsWith('#')) {
+          const h = cleanText(stripHash(p));
+          return h ? `<h2 class="sec" id="h${i}">${esc(h)}</h2>` : '';
+        }
+        const text = cleanText(p);
+        if (!text) return '';
         const f = state.favs[i];
         const cls = ['para', i === state.sel ? 'sel' : '', f && f.fav ? 'fav' : ''].join(' ');
         const star = f && f.fav ? '★ ' : '';
@@ -408,7 +448,7 @@ footer p{margin:0 0 6px}
           const adminBtn = state.pin ? ` <button class="tiny" type="button" data-hide="${i}">Hide note</button>` : '';
           note = `<div class="annot"><b>${esc(f.author || 'Anonymous')}:</b> ${esc(f.note)}${adminBtn}</div>`;
         }
-        return `<div class="${cls}" data-i="${i}">${star}${esc(p)}${note}</div>`;
+        return `<div class="${cls}" data-i="${i}">${star}${esc(text)}${note}</div>`;
       }).join('');
     }
 
@@ -423,11 +463,13 @@ footer p{margin:0 0 6px}
   }
 
   // ---------- saving favourites and notes ----------
+  // Returns true when the card saved the change.
   async function save(i, fav, note) {
-    if (state.busy) { say('Still saving. Please wait a moment.', true); return; }
+    if (state.busy) { say('Still saving. Please wait a moment.', true); return false; }
     state.busy = true;
     $('favBtn').disabled = true;
     $('noteBtn').disabled = true;
+    $('noteSave').disabled = true;
     try {
       const body = new URLSearchParams({
         title: state.title,
@@ -440,12 +482,15 @@ footer p{margin:0 0 6px}
       await loadFavs();
       renderArticle();
       say('Saved.');
+      return true;
     } catch (e) {
       fail(e);
+      return false;
     } finally {
       state.busy = false;
       $('favBtn').disabled = false;
       $('noteBtn').disabled = false;
+      $('noteSave').disabled = false;
     }
   }
 
@@ -460,12 +505,24 @@ footer p{margin:0 0 6px}
     save(state.sel, !f.fav, f.note || '');
   }
 
+  // Note panel (replaces the browser prompt)
   function editNote() {
     if (!requireSelection()) return;
     const f = state.favs[state.sel] || {};
-    const n = prompt('Note for this paragraph (280 characters max):', f.note || '');
-    if (n === null) return;
-    save(state.sel, !!f.fav, n.trim());
+    $('noteText').value = f.note || '';
+    $('notePanel').classList.remove('hidden');
+    $('noteText').focus();
+  }
+
+  function closeNote() {
+    $('notePanel').classList.add('hidden');
+  }
+
+  async function submitNote() {
+    if (state.sel < 0) { say('Tap a paragraph first.', true); return; }
+    const f = state.favs[state.sel] || {};
+    const ok = await save(state.sel, !!f.fav, $('noteText').value.trim());
+    if (ok) closeNote();
   }
 
   // ---------- notes page ----------
@@ -482,7 +539,7 @@ footer p{margin:0 0 6px}
         <div class="fav-item">
           <div class="ttl" data-t="${esc(f.title)}" data-p="${Number(f.para)}" role="button" tabindex="0">${esc(f.title)}</div>
           <div class="meta">${f.fav ? '★ Favourite · ' : ''}Paragraph ${Number(f.para) + 1} · ${esc(f.author || 'Anonymous')}</div>
-          <div class="snip">${esc(f.text || '')}</div>
+          <div class="snip">${esc(cleanText(f.text || ''))}</div>
           ${f.note ? `<div class="annot">${esc(f.note)}</div>` : ''}
         </div>`).join('');
     } catch (e) {
@@ -532,7 +589,8 @@ footer p{margin:0 0 6px}
         if (paras === null) {
           md += '> (could not load this article from the card)\n\n';
         } else {
-          md += `> ${stripHash(paras[f.para] || '') || '(paragraph not found)'}\n\n`;
+          const raw = cleanText(stripHash(paras[f.para] || '')) || '(paragraph not found)';
+          md += `> ${raw}\n\n`;
         }
         if (f.note) md += `Note by ${f.author || 'Anonymous'}: ${f.note}\n\n`;
       }
@@ -565,7 +623,8 @@ footer p{margin:0 0 6px}
     $('scanBtn').classList.toggle('hidden', !on);
   }
 
-  async function toggleAdmin() {
+  // Opens the PIN panel, or turns admin mode off if it's already on
+  function toggleAdmin() {
     if (state.pin) {
       state.pin = '';
       updateAdmin();
@@ -573,11 +632,18 @@ footer p{margin:0 0 6px}
       say('Admin mode off.');
       return;
     }
-    const pin = prompt('Admin PIN');
-    if (!pin) return;
+    $('adminPanel').classList.toggle('hidden');
+    if (!$('adminPanel').classList.contains('hidden')) $('adminPin').focus();
+  }
+
+  async function unlockAdmin() {
+    const pin = $('adminPin').value.trim();
+    if (!pin) { say('Enter the admin PIN.', true); return; }
     try {
       await api('/api/admin/check', { method: 'POST', body: new URLSearchParams({ pin }) });
       state.pin = pin;
+      $('adminPin').value = '';
+      $('adminPanel').classList.add('hidden');
       updateAdmin();
       renderArticle();
       say('Admin mode on.');
@@ -610,6 +676,9 @@ footer p{margin:0 0 6px}
   $('navSearch').addEventListener('click', () => show('search'));
   $('navFavs').addEventListener('click', showFavs);
   $('adminBtn').addEventListener('click', toggleAdmin);
+  $('adminUnlock').addEventListener('click', unlockAdmin);
+  $('adminCancel').addEventListener('click', () => $('adminPanel').classList.add('hidden'));
+  $('adminPin').addEventListener('keydown', e => { if (e.key === 'Enter') unlockAdmin(); });
 
   $('shuffleBtn').addEventListener('click', startFeed);
   $('moreBtn').addEventListener('click', loadFeed);
@@ -619,6 +688,8 @@ footer p{margin:0 0 6px}
   $('backBtn').addEventListener('click', () => show('search'));
   $('favBtn').addEventListener('click', toggleFav);
   $('noteBtn').addEventListener('click', editNote);
+  $('noteSave').addEventListener('click', submitNote);
+  $('noteCancel').addEventListener('click', closeNote);
   $('exportBtn').addEventListener('click', exportFavs);
   $('scanBtn').addEventListener('click', scanNotes);
 
