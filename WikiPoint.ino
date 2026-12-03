@@ -1,9 +1,10 @@
 /*
- * WikiBox hub - shared offline wiki + notes with a word filter
+ * WikiPoint - offline Wikipedia reader and shared notes hub
  * ESP32-C6-LCD-1.47 (ST7789 172x320) + microSD
  * Board: ESP32C6 Dev Module (esp32 by Espressif 3.x)
  * Library: GFX Library for Arduino (moononournation)
- * Tabs: WikiBox.ino and web_page.h
+ * Tabs: WikiPoint.ino and web_page.h
+ * Not endorsed by or affiliated with the Wikimedia Foundation.
  */
 #include <Arduino.h>
 #include <strings.h>
@@ -44,11 +45,11 @@
 #endif
 
 // ================== HUB CONFIG ==================
-const char* HUB_NAME    = "WikiBox";
-const char* HUB_WELCOME = "Welcome. Read offline articles and leave a short note for the next visitor. Notes are shared with everyone on this hub.";
-const char* HUB_LICENCE = "Article text from Wikipedia, licensed under CC BY-SA 4.0.";
+const char* HUB_NAME    = "WikiPoint";
+const char* HUB_WELCOME = "Welcome to WikiPoint. Read offline articles, see today's pick, and leave a short note for the next visitor. Notes are shared with everyone on this hub.";
+const char* HUB_LICENCE = "Article text from Wikipedia, CC BY-SA 4.0. WikiPoint is an independent project and is not endorsed by or affiliated with the Wikimedia Foundation.";
 const char* ADMIN_PIN   = "4821";        // CHANGE THIS. Sent in plain text on the open network.
-const char* AP_SSID     = "WikiBox";     // open network, no password
+const char* AP_SSID     = "WikiPoint";   // open network, no password
 const char* HOST_IP     = "192.168.4.1";
 
 const int HUB_MAX_NOTES = 200;           // shared notes kept on the card
@@ -57,8 +58,7 @@ const int HUB_NAME_MAX  = 20;            // characters per name
 const unsigned long POST_COOLDOWN_MS = 8000;   // one change per phone every 8 s
 
 // ================== WORD FILTER ==================
-// Lowercase only. Add or remove words here.
-// Words of 6+ letters are also matched inside longer text, so "motherfucker" is caught.
+// Lowercase only. Words of 6+ letters also match inside longer text.
 // Shorter words only match as whole words, so "class" is not blocked by "ass".
 const char* BLOCKED_WORDS[] = {
   "fuck", "fucker", "fucking", "shit", "bitch", "bastard", "cunt",
@@ -120,7 +120,7 @@ bool sdOk = false;
 int lastStations = -1;
 
 Screen screen = SCR_SPLASH;
-std::vector<Note> favList;            // visible notes, newest first
+std::vector<Note> favList;
 int favSel = 0;
 
 // Current article (contents view)
@@ -185,6 +185,16 @@ String tidy(String s) {
   return s;
 }
 
+// Scrambles a number so nearby inputs give unrelated articles
+uint32_t mix32(uint32_t x) {
+  x ^= x >> 16;
+  x *= 0x7feb352dU;
+  x ^= x >> 15;
+  x *= 0x846ca68bU;
+  x ^= x >> 16;
+  return x;
+}
+
 // ================= WORD FILTER =================
 
 // Maps common look-alike characters to letters: 3 -> e, @ -> a, $ -> s, etc.
@@ -215,8 +225,7 @@ bool containsBlocked(const String& s, size_t minLen) {
   return false;
 }
 
-// Returns true if the text contains a blocked word, including spaced-out
-// or punctuated versions such as "f u c k" or "f.u.c.k".
+// Catches blocked words, including spaced-out or punctuated versions such as "f.u.c.k"
 bool hasBlockedWord(const String& text) {
   String word, run, joined;
   for (size_t i = 0; i <= text.length(); i++) {
@@ -228,7 +237,7 @@ bool hasBlockedWord(const String& text) {
     if (isBlockedWord(word)) return true;
     joined += word;
     if (word.length() == 1) {
-      run += word;                       // collect single letters: f.u.c.k -> "fuck"
+      run += word;
     } else {
       if (containsBlocked(run, 3)) return true;
       run = "";
@@ -263,6 +272,14 @@ bool allowPost(IPAddress addr) {
 
 // ================= SD INDEX + ARTICLES =================
 
+uint32_t indexCount() {
+  File f = SD.open(IDX_PATH);
+  if (!f) return 0;
+  uint32_t n = f.size() / sizeof(IdxRec);
+  f.close();
+  return n;
+}
+
 bool readIdx(uint32_t i, IdxRec& r) {
   File f = SD.open(IDX_PATH);
   if (!f) return false;
@@ -292,20 +309,80 @@ uint32_t lowerBoundIdx(const char* q) {
   return lo;
 }
 
-// Picks a random article title from the index
+// ---- Interesting-article filter and card excerpts ----
+const uint32_t MIN_INTEREST_BYTES = 1500;   // skip stubs
+
+bool isInteresting(const IdxRec& r) {
+  if (r.len < MIN_INTEREST_BYTES) return false;
+  String t = String(r.title);
+  if (t.startsWith("List of") || t.startsWith("Index of") || t.startsWith("Outline of")) return false;
+  if (t.indexOf("disambiguation") >= 0) return false;
+  return true;
+}
+
+// Finds an interesting article at or after index start, wrapping around
+bool pickInteresting(uint32_t start, uint32_t count, IdxRec& r) {
+  for (uint32_t tries = 0; tries < 40 && tries < count; tries++) {
+    if (readIdx((start + tries) % count, r) && isInteresting(r)) return true;
+  }
+  return false;
+}
+
+// Removes leftover markup such as <ref ...> and <span ...>
+String stripTags(const String& s) {
+  String o;
+  bool inTag = false;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '<') inTag = true;
+    else if (c == '>') inTag = false;
+    else if (!inTag) o += c;
+  }
+  return o;
+}
+
+// First real paragraph of an article, read from the card (about 900 bytes)
+String snippetFor(const IdxRec& r) {
+  char path[24];
+  snprintf(path, sizeof(path), "/WIKI/A%03u.DAT", (unsigned)r.file);
+  File f = SD.open(path);
+  if (!f) return "";
+  uint32_t n = r.len < 900 ? r.len : 900;
+  char* buf = (char*)malloc(n + 1);
+  if (!buf) { f.close(); return ""; }
+  f.seek(r.off);
+  f.read((uint8_t*)buf, n);
+  buf[n] = 0;
+  f.close();
+  String text = String(buf);
+  free(buf);
+
+  int start = 0;
+  while (start < (int)text.length()) {
+    int nl = text.indexOf('\n', start);
+    String line = (nl < 0) ? text.substring(start) : text.substring(start, nl);
+    start = (nl < 0) ? (int)text.length() : nl + 1;
+    line = stripTags(line);
+    line.trim();
+    if (line.length() == 0 || line.startsWith("#")) continue;
+    if (line.length() > 160) {
+      int sp = line.lastIndexOf(' ', 160);
+      line = line.substring(0, sp > 60 ? sp : 160) + "...";
+    }
+    return ascii(line);
+  }
+  return "";
+}
+
+// Picks a random interesting article title (used by the board's button)
 bool randomTitle(String& out) {
   if (!sdOk) return false;
-  File f = SD.open(IDX_PATH);
-  if (!f) return false;
-  uint32_t count = f.size() / sizeof(IdxRec);
-  if (count == 0) { f.close(); return false; }
-  uint32_t i = (uint32_t)random((long)count);
+  uint32_t count = indexCount();
+  if (count == 0) return false;
   IdxRec r;
-  f.seek(i * sizeof(IdxRec));
-  bool ok = f.read((uint8_t*)&r, sizeof(r)) == sizeof(r);
-  f.close();
-  if (ok) out = String(r.title);
-  return ok;
+  if (!pickInteresting((uint32_t)random((long)count), count, r)) return false;
+  out = String(r.title);
+  return true;
 }
 
 // Splits text on '\n'. Paragraph index = position in this list.
@@ -406,7 +483,7 @@ int findNote(const std::vector<Note>& v, const String& title, int para) {
   return -1;
 }
 
-// Loads visible notes into favList, newest first (used by the device)
+// Loads visible notes into favList, newest first (used by the board)
 void loadVisibleNotes() {
   std::vector<Note> all;
   loadNotes(all);
@@ -439,6 +516,51 @@ void handleHub() {
   String out = "{\"name\":\"" + jsonEsc(HUB_NAME) +
                "\",\"welcome\":\"" + jsonEsc(HUB_WELCOME) +
                "\",\"licence\":\"" + jsonEsc(HUB_LICENCE) + "\"}";
+  server.send(200, "application/json", out);
+}
+
+// Today's pick: the same article for everyone on the same day.
+// The phone sends the date as a number (YYYYMMDD), since the board has no clock.
+void handleDaily() {
+  if (!sdOk) { server.send(503, "text/plain", "The card is not available."); return; }
+  uint32_t count = indexCount();
+  if (count == 0) { server.send(404, "text/plain", "No articles on the card."); return; }
+  uint32_t day = (uint32_t)server.arg("d").toInt();
+  IdxRec r;
+  if (!pickInteresting(mix32(day) % count, count, r)) {
+    server.send(404, "text/plain", "No suitable article today.");
+    return;
+  }
+  String out = "{\"t\":\"" + jsonEsc(String(r.title)) +
+               "\",\"d\":\"" + jsonEsc(snippetFor(r)) + "\"}";
+  server.send(200, "application/json", out);
+}
+
+// Discovery feed: a repeatable random list. Same seed and offset give the same items.
+void handleFeed() {
+  if (!sdOk) { server.send(503, "text/plain", "The card is not available."); return; }
+  uint32_t seed = (uint32_t)server.arg("seed").toInt();
+  int from = server.arg("from").toInt();
+  int n = server.arg("n").toInt();
+  if (from < 0) from = 0;
+  if (n < 1) n = 10;
+  if (n > 20) n = 20;
+
+  uint32_t count = indexCount();
+  String out = "[";
+  bool first = true;
+  if (count > 0) {
+    for (int k = 0; k < n; k++) {
+      uint32_t start = mix32(seed + (uint32_t)(from + k) * 0x9E3779B9U) % count;
+      IdxRec r;
+      if (!pickInteresting(start, count, r)) continue;
+      if (!first) out += ",";
+      first = false;
+      out += "{\"t\":\"" + jsonEsc(String(r.title)) +
+             "\",\"d\":\"" + jsonEsc(snippetFor(r)) + "\"}";
+    }
+  }
+  out += "]";
   server.send(200, "application/json", out);
 }
 
@@ -644,6 +766,8 @@ void handleAdminScan() {
 void setupWeb() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/hub", HTTP_GET, handleHub);
+  server.on("/api/daily", HTTP_GET, handleDaily);
+  server.on("/api/feed", HTTP_GET, handleFeed);
   server.on("/api/search", HTTP_GET, handleSearch);
   server.on("/api/random", HTTP_GET, handleRandom);
   server.on("/api/article", HTTP_GET, handleArticle);
@@ -692,21 +816,72 @@ bool openArticleToc(const String& title) {
 
 // ================= DEVICE DISPLAY =================
 
-void drawSplash() {
-  gfx->fillScreen(BLACK);
+// The board is portrait (172 x 320) for reading and landscape (320 x 172) for the splash
+void setLandscape() { gfx->setRotation(1); }
+void setPortrait()  { gfx->setRotation(0); }
+
+// ---- Splash bounce (DVD-style) ----
+const unsigned long BOUNCE_STEP_MS = 40;   // time per pixel step; raise to slow down
+const int SPLASH_W = 162;                  // width of the "WikiPoint" line
+const int SPLASH_NAME_H = 24;              // text size 3
+const int SPLASH_COUNT_H = 16;             // text size 2
+const int SPLASH_GAP = 8;
+const int SPLASH_H = SPLASH_NAME_H + SPLASH_GAP + SPLASH_COUNT_H;
+
+int bx = 10, by = 40;     // current top-left of the splash block
+int bdx = 1, bdy = 1;     // direction of travel
+int lastBx = -1, lastBy = -1;
+unsigned long lastBounceStep = 0;
+
+// Draws the name and online count inside the block at (x, y)
+void drawSplashBlock(int x, int y) {
+  String count = "online: " + String(lastStations < 0 ? 0 : lastStations);
+  int countW = count.length() * 6 * 2;
+
   gfx->setTextSize(3);
   gfx->setTextColor(WHITE);
-  gfx->setCursor(23, 120);
-  gfx->print("WikiBox");
+  gfx->setCursor(x, y);
+  gfx->print("WikiPoint");
 
   gfx->setTextSize(2);
   gfx->setTextColor(CYAN);
-  gfx->setCursor(30, 180);
-  gfx->print("online: ");
-  gfx->print(lastStations < 0 ? 0 : lastStations);
+  gfx->setCursor(x + (SPLASH_W - countW) / 2, y + SPLASH_NAME_H + SPLASH_GAP);
+  gfx->print(count);
+}
+
+void drawSplash() {
+  setLandscape();
+  gfx->fillScreen(BLACK);
+  drawSplashBlock(bx, by);
+  lastBx = bx;
+  lastBy = by;
+}
+
+// Moves the splash block one step and bounces it off the screen edges
+void animateSplash() {
+  if (screen != SCR_SPLASH || !screenOn) return;
+  unsigned long now = millis();
+  if (now - lastBounceStep < BOUNCE_STEP_MS) return;
+  lastBounceStep = now;
+
+  int maxX = gfx->width()  - SPLASH_W;   // 320 - 162 in landscape
+  int maxY = gfx->height() - SPLASH_H;   // 172 - 48
+
+  bx += bdx;
+  by += bdy;
+  if (bx <= 0)    { bx = 0;    bdx = 1;  }
+  if (bx >= maxX) { bx = maxX; bdx = -1; }
+  if (by <= 0)    { by = 0;    bdy = 1;  }
+  if (by >= maxY) { by = maxY; bdy = -1; }
+
+  if (lastBx >= 0) gfx->fillRect(lastBx, lastBy, SPLASH_W, SPLASH_H, BLACK);
+  drawSplashBlock(bx, by);
+  lastBx = bx;
+  lastBy = by;
 }
 
 void drawFavs() {
+  setPortrait();
   gfx->fillScreen(BLACK);
   gfx->setTextSize(1);
   gfx->setTextColor(CYAN);
@@ -747,6 +922,7 @@ void drawFavs() {
 }
 
 void drawToc() {
+  setPortrait();
   gfx->fillScreen(BLACK);
   gfx->setTextSize(1);
   gfx->setTextColor(CYAN);
@@ -800,6 +976,7 @@ void wrapText(String text, std::vector<String>& out) {
 }
 
 void drawRead() {
+  setPortrait();
   gfx->fillScreen(BLACK);
   gfx->setTextSize(1);
   gfx->setTextColor(CYAN);
@@ -1010,7 +1187,7 @@ void setup() {
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID);                           // open network
   dns.start(53, "*", WiFi.softAPIP());
-  if (MDNS.begin("wikibox")) Serial.println("mDNS: wikibox.local");
+  if (MDNS.begin("wikipoint")) Serial.println("mDNS: wikipoint.local");
 
   setupWeb();
   server.begin();
@@ -1025,6 +1202,7 @@ void loop() {
   server.handleClient();
   pollButton();
   checkClients();
+  animateSplash();
   if (screenOn && millis() - lastActivity > SLEEP_AFTER_MS) sleepScreen();
   delay(2);
 }
