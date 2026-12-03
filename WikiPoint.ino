@@ -48,7 +48,7 @@
 const char* HUB_NAME    = "WikiPoint";
 const char* HUB_WELCOME = "Welcome to WikiPoint. Read offline articles, see today's pick, and leave a short note for the next visitor. Notes are shared with everyone on this hub.";
 const char* HUB_LICENCE = "Article text from Wikipedia, CC BY-SA 4.0. WikiPoint is an independent project and is not endorsed by or affiliated with the Wikimedia Foundation.";
-const char* ADMIN_PIN   = "4821";        // CHANGE THIS. Sent in plain text on the open network.
+const char* ADMIN_PIN   = "1984";        // CHANGE THIS. Sent in plain text on the open network.
 const char* AP_SSID     = "WikiPoint";   // open network, no password
 const char* HOST_IP     = "192.168.4.1";
 
